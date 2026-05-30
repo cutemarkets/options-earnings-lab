@@ -12,7 +12,7 @@ This repo is designed to sit next to the SDKs, not replace them. When you need m
 ## What Is In Scope
 
 - implied move from the ATM straddle
-- realized move after earnings
+- realized move after earnings from manual closes or explicit CuteMarkets stock close lookup dates
 - quote-quality summaries for contract-level quotes
 - simple helpers for selecting an ATM pair
 
@@ -45,7 +45,24 @@ Data-backed examples:
 ```bash
 options-earnings-lab atm-pair --underlying MSFT --event-date 2026-04-29
 options-earnings-lab event-study --underlying MSFT --event-date 2026-04-29 --include-quote-quality
+options-earnings-lab event-study \
+  --underlying MSFT \
+  --event-date 2026-04-29 \
+  --pre-close-date 2026-04-28 \
+  --post-close-date 2026-04-30
 ```
+
+Manual realized-move inputs remain supported:
+
+```bash
+options-earnings-lab event-study \
+  --underlying MSFT \
+  --event-date 2026-04-29 \
+  --pre-close 395 \
+  --post-close 410
+```
+
+Batch CSVs may include `pre_close_date` and `post_close_date` columns. The CLI also accepts `--pre-close-date` and `--post-close-date` defaults for batch rows that omit those columns.
 
 ## Example Script
 

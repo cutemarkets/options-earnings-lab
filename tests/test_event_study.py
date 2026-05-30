@@ -53,6 +53,19 @@ class _FakeOptions:
         return _FakePage(self._chain_rows)
 
 
+class _FakeStocks:
+    def __init__(self):
+        self.requests = []
+
+    def open_close(self, underlying, close_date):
+        self.requests.append((underlying, close_date))
+        closes = {
+            "2026-04-28": 395.0,
+            "2026-04-30": 410.0,
+        }
+        return {"close": closes[close_date]}
+
+
 class _FakeClient:
     def __init__(self):
         rows = [
@@ -83,6 +96,7 @@ class _FakeClient:
         ]
         self.tickers = _FakeTickers()
         self.options = _FakeOptions(rows)
+        self.stocks = _FakeStocks()
 
     def close(self):
         return None
@@ -130,6 +144,30 @@ def test_event_study_cli_uses_mocked_sdk() -> None:
     assert payload["call_quote_quality"]["observations"] == 2
 
 
+def test_event_study_cli_can_lookup_realized_closes_from_stock_dates() -> None:
+    fake_client = _FakeClient()
+    with patch.object(earnings_cli, "_load_client_class", return_value=lambda: fake_client), patch(
+        "builtins.print"
+    ) as print_mock:
+        exit_code = earnings_cli.main(
+            [
+                "event-study",
+                "--underlying",
+                "MSFT",
+                "--event-date",
+                "2026-04-29",
+                "--pre-close-date",
+                "2026-04-28",
+                "--post-close-date",
+                "2026-04-30",
+            ]
+        )
+    assert exit_code == 0
+    payload = json.loads(print_mock.call_args[0][0])
+    assert payload["realized_move_pct"] == (410.0 - 395.0) / 395.0
+    assert fake_client.stocks.requests == [("MSFT", "2026-04-28"), ("MSFT", "2026-04-30")]
+
+
 def test_batch_event_study_skips_incomplete_rows() -> None:
     with tempfile.TemporaryDirectory() as tmp_dir:
         input_csv = Path(tmp_dir) / "input.csv"
@@ -155,3 +193,35 @@ def test_batch_event_study_skips_incomplete_rows() -> None:
         assert len(rows) == 2
         assert rows[0]["status"] == "ok"
         assert rows[1]["status"] == "skipped"
+
+
+def test_batch_event_study_accepts_close_date_columns() -> None:
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        input_csv = Path(tmp_dir) / "input.csv"
+        output_csv = Path(tmp_dir) / "output.csv"
+        with input_csv.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=["underlying", "event_date", "pre_close_date", "post_close_date"])
+            writer.writeheader()
+            writer.writerow(
+                {
+                    "underlying": "MSFT",
+                    "event_date": "2026-04-29",
+                    "pre_close_date": "2026-04-28",
+                    "post_close_date": "2026-04-30",
+                }
+            )
+        with patch.object(earnings_cli, "_load_client_class", return_value=_FakeClient), patch("builtins.print"):
+            exit_code = earnings_cli.main(
+                [
+                    "batch-event-study",
+                    "--input-csv",
+                    str(input_csv),
+                    "--output-csv",
+                    str(output_csv),
+                ]
+            )
+        assert exit_code == 0
+        with output_csv.open("r", encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        assert rows[0]["status"] == "ok"
+        assert float(rows[0]["realized_move_pct"]) == (410.0 - 395.0) / 395.0

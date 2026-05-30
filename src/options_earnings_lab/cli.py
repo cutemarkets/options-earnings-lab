@@ -25,6 +25,42 @@ def _json_default(value: Any) -> Any:
     return str(value)
 
 
+def _get(value: Any, key: str) -> Any:
+    if isinstance(value, dict):
+        return value.get(key)
+    return getattr(value, key, None)
+
+
+def _extract_close(value: Any) -> float:
+    candidates = [value, _get(value, "results"), _get(value, "result")]
+    for candidate in candidates:
+        if isinstance(candidate, list):
+            candidate = candidate[0] if candidate else None
+        if candidate is None:
+            continue
+        close_value = _get(candidate, "close")
+        if close_value is None:
+            close_value = _get(candidate, "c")
+        if close_value is not None:
+            return float(close_value)
+    raise ValueError("stock close response did not contain close/c")
+
+
+def _stock_close(client: Any, underlying: str, close_date: Optional[str]) -> Optional[float]:
+    date_text = str(close_date or "").strip()
+    if not date_text:
+        return None
+    stocks = getattr(client, "stocks", None)
+    if stocks is None:
+        raise RuntimeError("CuteMarkets client does not expose stocks; upgrade cutemarkets-python for stock close lookup.")
+    if hasattr(stocks, "open_close"):
+        return _extract_close(stocks.open_close(underlying, date_text))
+    aggs = getattr(stocks, "aggs", None)
+    if aggs is not None and hasattr(aggs, "open_close"):
+        return _extract_close(aggs.open_close(underlying, date_text))
+    raise RuntimeError("CuteMarkets client does not expose stocks.open_close; upgrade cutemarkets-python.")
+
+
 def _quote_rows(client: Any, option_symbol: str, limit: int) -> List[Dict[str, Any]]:
     try:
         page = client.options.quotes.list(option_symbol, limit=max(int(limit), 1))
@@ -45,10 +81,18 @@ def _event_study_payload(
     expiry: Optional[str],
     pre_close: Optional[float],
     post_close: Optional[float],
+    pre_close_date: Optional[str],
+    post_close_date: Optional[str],
     include_quote_quality: bool,
     quote_limit: int,
     max_usable_spread_pct: float,
 ) -> Dict[str, Any]:
+    resolved_pre_close = _stock_close(client, underlying, pre_close_date)
+    resolved_post_close = _stock_close(client, underlying, post_close_date)
+    if resolved_pre_close is None:
+        resolved_pre_close = pre_close
+    if resolved_post_close is None:
+        resolved_post_close = post_close
     expirations = list(client.tickers.expirations(underlying).results or [])
     resolved_expiry = str(expiry or select_first_post_event_expiry(expirations, event_date))
     chain = client.options.chain(underlying, expiration_date=resolved_expiry, limit=250)
@@ -57,8 +101,8 @@ def _event_study_payload(
         event_date=event_date,
         expiry=resolved_expiry,
         chain_results=list(chain.results or []),
-        pre_close=pre_close,
-        post_close=post_close,
+        pre_close=resolved_pre_close,
+        post_close=resolved_post_close,
     )
     if not include_quote_quality:
         return preliminary.to_dict()
@@ -69,8 +113,8 @@ def _event_study_payload(
         event_date=event_date,
         expiry=resolved_expiry,
         chain_results=list(chain.results or []),
-        pre_close=pre_close,
-        post_close=post_close,
+        pre_close=resolved_pre_close,
+        post_close=resolved_post_close,
         call_quote_rows=call_rows,
         put_quote_rows=put_rows,
         max_usable_spread_pct=max_usable_spread_pct,
@@ -121,6 +165,8 @@ def build_parser() -> argparse.ArgumentParser:
     event_study.add_argument("--expiry", default="")
     event_study.add_argument("--pre-close", type=float, default=None)
     event_study.add_argument("--post-close", type=float, default=None)
+    event_study.add_argument("--pre-close-date", default="", help="Fetch the underlying close for this date.")
+    event_study.add_argument("--post-close-date", default="", help="Fetch the underlying close for this date.")
     event_study.add_argument("--include-quote-quality", action="store_true")
     event_study.add_argument("--quote-limit", type=int, default=50)
     event_study.add_argument("--max-usable-spread-pct", type=float, default=0.10)
@@ -129,6 +175,8 @@ def build_parser() -> argparse.ArgumentParser:
     batch = subparsers.add_parser("batch-event-study", help="Run a CSV batch of earnings event studies.")
     batch.add_argument("--input-csv", required=True)
     batch.add_argument("--output-csv", required=True)
+    batch.add_argument("--pre-close-date", default="", help="Default pre-event close date when CSV rows omit pre_close_date.")
+    batch.add_argument("--post-close-date", default="", help="Default post-event close date when CSV rows omit post_close_date.")
     batch.add_argument("--include-quote-quality", action="store_true")
     batch.add_argument("--quote-limit", type=int, default=50)
     batch.add_argument("--max-usable-spread-pct", type=float, default=0.10)
@@ -180,6 +228,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 expiry=str(args.expiry).strip() or None,
                 pre_close=args.pre_close,
                 post_close=args.post_close,
+                pre_close_date=str(args.pre_close_date).strip() or None,
+                post_close_date=str(args.post_close_date).strip() or None,
                 include_quote_quality=bool(args.include_quote_quality),
                 quote_limit=int(args.quote_limit),
                 max_usable_spread_pct=float(args.max_usable_spread_pct),
@@ -209,6 +259,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                     continue
                 pre_close = row.get("pre_close")
                 post_close = row.get("post_close")
+                pre_close_date = str(row.get("pre_close_date") or args.pre_close_date or "").strip() or None
+                post_close_date = str(row.get("post_close_date") or args.post_close_date or "").strip() or None
                 try:
                     payload = _event_study_payload(
                         client=client,
@@ -217,6 +269,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                         expiry=str(row.get("expiry") or "").strip() or None,
                         pre_close=float(pre_close) if pre_close not in (None, "") else None,
                         post_close=float(post_close) if post_close not in (None, "") else None,
+                        pre_close_date=pre_close_date,
+                        post_close_date=post_close_date,
                         include_quote_quality=bool(args.include_quote_quality),
                         quote_limit=int(args.quote_limit),
                         max_usable_spread_pct=float(args.max_usable_spread_pct),
